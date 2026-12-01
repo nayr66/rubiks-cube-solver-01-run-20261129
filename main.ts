@@ -1,4 +1,5 @@
-// Rubik's Cube solver entry: Kociemba two-phase with iterative deepening on total length,
+// Rubik's Cube solver entry: Kociemba two-phase, single-pass best-tracking search with
+// a combined (twist,flip) pruning table, solution post-shortening,
 // axis conjugations and inverse-cube views, budgeted by search nodes (never the clock),
 // so both graded executions answer byte for byte the same.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -9,8 +10,8 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Nodes per cube. Calibrated so the whole set finishes well inside the 60 s wall
-// on the practice set (init ~1 s, then ~0.7 s per cube locally).
-const NODES_PER_CUBE = 25000000;
+// on the practice set (init ~1.7 s, then ~1.7 s per cube locally, ~19 s total).
+const NODES_PER_CUBE = 2500000;
 
 initTables();
 for (const id of readdirSync(I).sort()) {
