@@ -412,9 +412,11 @@ function phase2LB(corner, udEdge, slicePerm) {
   return a > b ? a : b;
 }
 
-// Phase 2 IDA*: first (hence shortest) solution of length <= limit, or null.
-// A tail-map hit ends the search at once: its distance is exact, and smaller
-// limits were already exhausted, so the completion is shortest.
+// Phase 2 bounded DFS: first solution of length <= limit, or null. Children
+// are tried in order of increasing child lower bound, so a solution (when one
+// exists) is usually found without exhausting the tree; exhausting the tree
+// still proves no solution of length <= limit exists for this leaf. A tail-map
+// hit ends the search at once with an exact completion.
 // Throws BudgetExceeded when the node budget (down to budget.floor) runs out.
 function searchPhase2(corner0, udEdge0, slicePerm0, limit, lastFace0, budget) {
   const lb = phase2LB(corner0, udEdge0, slicePerm0);
@@ -422,16 +424,27 @@ function searchPhase2(corner0, udEdge0, slicePerm0, limit, lastFace0, budget) {
   const floor = budget.floor ?? 0;
   const path = [];
   let result = null;
-  function dfs(corner, udEdge, slicePerm, remaining, lastFace) {
+  // Scratch child lists indexed by depth (path.length), reused across the
+  // recursion without clobbering a parent frame's pending children.
+  const MAXD = 24;
+  const childMi = new Int32Array(MAXD * 10);
+  const childLb = new Int32Array(MAXD * 10);
+  const childC = new Int32Array(MAXD * 10);
+  const childU = new Int32Array(MAXD * 10);
+  const childS = new Int32Array(MAXD * 10);
+  function dfs(corner, udEdge, slicePerm, remaining, lastFace, nodeLb) {
     if (result) return;
     if (--budget.nodes < floor) throw new BudgetExceeded();
     if (remaining === 0) {
       if (corner === 0 && udEdge === 0 && slicePerm === 0) result = path.slice();
       return;
     }
-    const ts = tailSeq((corner * 40320 + udEdge) * 24 + slicePerm);
-    if (ts && ts.length <= remaining) { result = path.concat(ts); return; }
-    if (phase2LB(corner, udEdge, slicePerm) > remaining) return;
+    if (nodeLb <= TAIL_DEPTH) {
+      const ts = tailSeq((corner * 40320 + udEdge) * 24 + slicePerm);
+      if (ts && ts.length <= remaining) { result = path.concat(ts); return; }
+    }
+    const off = path.length * 10;
+    let n = 0;
     for (let mi = 0; mi < 10; mi++) {
       const move = PHASE2_MOVES[mi];
       const face = (move / 3) | 0;
@@ -439,14 +452,34 @@ function searchPhase2(corner0, udEdge0, slicePerm0, limit, lastFace0, budget) {
       if (lastFace >= 0 && OPPOSITE[face] === lastFace && face < lastFace) continue;
       const nc = cornerMove[corner * 10 + mi], nu = udEdgeMove[udEdge * 10 + mi], ns = slicePermMove[slicePerm * 10 + mi];
       const la = cornerSlicePrune[nc * 24 + ns], lb2 = udEdgeSlicePrune[nu * 24 + ns];
-      if ((la > lb2 ? la : lb2) > remaining - 1) continue;
+      const clb = la > lb2 ? la : lb2;
+      if (clb > remaining - 1) continue;
+      childMi[off + n] = mi; childLb[off + n] = clb; childC[off + n] = nc; childU[off + n] = nu; childS[off + n] = ns; n++;
+    }
+    // Insertion sort by (lb, mi): deterministic, n <= 10.
+    for (let i = 1; i < n; i++) {
+      const mi = childMi[off + i], lbv = childLb[off + i], c = childC[off + i], u = childU[off + i], s = childS[off + i];
+      let j = i - 1;
+      while (j >= 0 && (childLb[off + j] > lbv || (childLb[off + j] === lbv && childMi[off + j] > mi))) {
+        childMi[off + j + 1] = childMi[off + j]; childLb[off + j + 1] = childLb[off + j]; childC[off + j + 1] = childC[off + j]; childU[off + j + 1] = childU[off + j]; childS[off + j + 1] = childS[off + j]; j--;
+      }
+      childMi[off + j + 1] = mi; childLb[off + j + 1] = lbv; childC[off + j + 1] = c; childU[off + j + 1] = u; childS[off + j + 1] = s;
+    }
+    for (let i = 0; i < n; i++) {
+      const move = PHASE2_MOVES[childMi[off + i]];
       path.push(move);
-      dfs(nc, nu, ns, remaining - 1, face);
+      dfs(childC[off + i], childU[off + i], childS[off + i], remaining - 1, (move / 3) | 0, childLb[off + i]);
       path.pop();
       if (result) return;
     }
   }
-  for (let lim = lb; lim <= limit && !result; lim++) dfs(corner0, udEdge0, slicePerm0, lim, lastFace0);
+  // IDA*: iterate the bound from the lower bound up. Searching directly at
+  // `limit` (often far above lb early on) wanders a huge tree before finding
+  // any solution; the iterated bound finds the leaf's shortest completion
+  // while exploring only trees of that size.
+  for (let lim = lb; lim <= limit && !result; lim++) {
+    dfs(corner0, udEdge0, slicePerm0, lim, lastFace0, lb);
+  }
   return result;
 }
 
@@ -465,47 +498,58 @@ function solveView2(cube, budget, maxTotal) {
   const path1 = [];
   let complete = true;
 
-  // Cube state tracked incrementally along path1 (apply/undo in place), so a
-  // G1 leaf reads phase-2 coords directly instead of replaying the path.
-  const state = { cp: cube.cp.slice(), co: cube.co.slice(), ep: cube.ep.slice(), eo: cube.eo.slice() };
-
   // Phase-2 result cache: many phase-1 paths land on the same G1 state.
   // Key includes lastFace because the first phase-2 move is restricted by it.
   const p2cache = new Map();
-  function tryPhase2(lastFace) {
-    const corner = cornerCoord(state), udEdge = udEdgeCoord(state), sp = slicePermCoord(state);
-    const limit = bestLen - 1 - path1.length;
-    if (limit < 0) return;
-    if (phase2LB(corner, udEdge, sp) > limit) return;
-    const ck = ((corner * 40320 + udEdge) * 24 + sp) * 8 + (lastFace + 1);
+  function solveLeaf(leaf) {
+    const limit = bestLen - 1 - leaf.path.length;
+    if (limit < leaf.lb2) return;
+    const ck = ((leaf.corner * 40320 + leaf.udEdge) * 24 + leaf.sp) * 8 + (leaf.lastFace + 1);
     const hit = p2cache.get(ck);
     if (hit) {
       if (hit.moves && hit.moves.length <= limit) {
-        const total = path1.concat(hit.moves);
+        const total = leaf.path.concat(hit.moves);
         if (total.length < bestLen) { best = total; bestLen = total.length; }
         return;
       }
       if (hit.fail >= limit) return;
     }
-    const r = searchPhase2(corner, udEdge, sp, limit, lastFace, budget);
+    const r = searchPhase2(leaf.corner, leaf.udEdge, leaf.sp, limit, leaf.lastFace, budget);
     if (r) {
       const prev = hit?.moves;
       p2cache.set(ck, { moves: prev && prev.length <= r.length ? prev : r, fail: hit?.fail ?? -1 });
-      const total = path1.concat(r);
+      const total = leaf.path.concat(r);
       if (total.length < bestLen) { best = total; bestLen = total.length; }
     } else {
       p2cache.set(ck, { moves: hit?.moves ?? null, fail: Math.max(hit?.fail ?? -1, limit) });
     }
   }
 
-  function dfs1(twist, flip, slice, remaining, lastFace, lb) {
+  // Per-depth leaf cap: enumerating every G1 leaf at one phase-1 depth can
+  // consume the whole budget before deeper depths (which yield the shortest
+  // totals) are ever reached. Collect at most LEAF_CAP leaves per depth in
+  // best-first child order, attack them in phase-2-LB order, then move deeper.
+  const LEAF_CAP = 600;
+  class LeafCap extends Error {}
+  let leaves = [];
+  function collect(twist, flip, slice, remaining, lastFace, lb) {
     if (--budget.nodes < floor) throw new BudgetExceeded();
     if (remaining === 0) {
-      if (twist === 0 && flip === 0 && slice === SLICE_SOLVED) tryPhase2(lastFace);
+      if (twist === 0 && flip === 0 && slice === SLICE_SOLVED) {
+        const st = { cp: cube.cp.slice(), co: cube.co.slice(), ep: cube.ep.slice(), eo: cube.eo.slice() };
+        for (const m of path1) applyInPlace(st, m);
+        const corner = cornerCoord(st), udEdge = udEdgeCoord(st), sp = slicePermCoord(st);
+        const lb2 = phase2LB(corner, udEdge, sp);
+        if (path1.length + lb2 < bestLen) {
+          leaves.push({ path: path1.slice(), corner, udEdge, sp, lb2, lastFace });
+          if (leaves.length >= LEAF_CAP) throw new LeafCap();
+        }
+      }
       return;
     }
     if (lb > remaining) return;
     if (path1.length + lb >= bestLen) return;
+    const kids = [];
     for (let move = 0; move < 18; move++) {
       const face = (move / 3) | 0;
       if (face === lastFace) continue;
@@ -515,17 +559,34 @@ function solveView2(cube, budget, maxTotal) {
       const clb = la > lb2 ? (la > lc ? la : lc) : (lb2 > lc ? lb2 : lc);
       if (clb > remaining - 1) continue;
       if (path1.length + 1 + clb >= bestLen) continue;
+      kids.push([clb, move, nt, nf, ns]);
+    }
+    kids.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    for (const [clb, move, nt, nf, ns] of kids) {
       path1.push(move);
-      applyInPlace(state, move);
-      dfs1(nt, nf, ns, remaining - 1, face, clb);
-      applyInPlace(state, invMove(move));
+      collect(nt, nf, ns, remaining - 1, (move / 3) | 0, clb);
       path1.pop();
     }
   }
 
   try {
     for (let d1 = lb1; d1 < bestLen && d1 <= maxTotal; d1++) {
-      dfs1(twist0, flip0, slice0, d1, -1, lb1);
+      leaves = [];
+      let capped = false;
+      try {
+        collect(twist0, flip0, slice0, d1, -1, lb1);
+      } catch (e) {
+        if (e instanceof LeafCap) { capped = true; complete = false; }
+        else if (e instanceof BudgetExceeded) { complete = false; }
+        else throw e;
+      }
+      leaves.sort((a, b) => (a.lb2 - b.lb2) || (a.corner - b.corner) || (a.udEdge - b.udEdge) || (a.sp - b.sp) || (a.lastFace - b.lastFace));
+      for (const leaf of leaves) {
+        if (d1 + leaf.lb2 >= bestLen) break;
+        solveLeaf(leaf);
+      }
+      if (budget.nodes <= floor) { complete = false; break; }
+      void capped;
     }
   } catch (e) {
     if (!(e instanceof BudgetExceeded)) throw e;
@@ -693,7 +754,6 @@ export function solveCubeEx(cube, nodeBudget) {
     views.push({ cube: rotated, mapBack });
     views.push({ cube: inverseCube(rotated), mapBack: (moves) => mapBack(invertSol(moves)) });
   }
-  const activeViews = views;
   let best = null;
   const consider = (moves) => {
     if (!moves) return;
@@ -715,35 +775,32 @@ export function solveCubeEx(cube, nodeBudget) {
       budget.floor = 0;
     }
   };
-  // Stage A: quick pass (at most ~1/4 of the budget across all views, so the
-  // improvement passes below always have nodes left to spend)
-  const quickSlice = Math.max(60000, (nodeBudget / (activeViews.length * 4)) | 0);
-  const stageA = [];
-  for (const v of activeViews) {
-    const r = runSlice(v, 22, quickSlice);
-    if (r.moves) { consider(r.moves); stageA.push({ v, len: r.moves.length }); }
-    else stageA.push({ v, len: 99 });
-    if (r.complete && r.moves) return { moves: best, used: nodeBudget - budget.nodes };
+  // Order views by their phase-1 lower bound (cheapest first; original order
+  // breaks ties, so the identity view leads among equals). Each view then gets
+  // ONE continuous search with a decreasing share of the budget: restarting a
+  // view from depth lb1 re-spends nodes re-proving shallow depths, so a single
+  // deep pass per view beats repeated shallow passes. Unused nodes (a view
+  // that finishes early) stay in the shared budget for later views.
+  const ordered = views.map((v, i) => ({
+    v, i,
+    lb: phase1LB(twistCoord(v.cube), flipCoord(v.cube), sliceCoord(v.cube)),
+  })).sort((a, b) => (a.lb - b.lb) || (a.i - b.i)).map((e) => e.v);
+  const shares = [0.35, 0.25, 0.15, 0.10, 0.05, 0.04, 0.03, 0.03];
+  for (let vi = 0; vi < ordered.length; vi++) {
+    if (budget.nodes <= 0) break;
+    const maxTotal = best ? best.length - 1 : 22;
+    if (maxTotal < 0) break;
+    const slice = vi === ordered.length - 1
+      ? budget.nodes
+      : Math.min(budget.nodes, Math.max(200000, (nodeBudget * shares[vi]) | 0));
+    const r = runSlice(ordered[vi], maxTotal, slice);
+    if (r.moves) consider(r.moves);
+    if (r.complete && best) return { moves: best, used: nodeBudget - budget.nodes }; // proven optimal
   }
-  if (!best) {
-    // No view found anything within its slice: spend the rest on the identity view.
-    const r = runSlice(activeViews[0], 22, budget.nodes);
+  if (!best && budget.nodes > 0) {
+    // No view found anything within its slice: spend the rest on the first view.
+    const r = runSlice(ordered[0], 22, budget.nodes);
     consider(r.moves);
-    return { moves: best, used: nodeBudget - budget.nodes };
-  }
-  // Stage B: improvement passes, best views first
-  stageA.sort((a, b) => a.len - b.len);
-  let improved = true;
-  while (improved && budget.nodes > 0) {
-    improved = false;
-    for (const { v } of stageA) {
-      if (budget.nodes <= 0) break;
-      const before = best.length;
-      const slice = Math.max(300000, (budget.nodes / 2) | 0);
-      const r = runSlice(v, before - 1, slice);
-      if (r.moves) { consider(r.moves); if (best.length < before) improved = true; }
-      if (r.complete) return { moves: best, used: nodeBudget - budget.nodes }; // proven optimal
-    }
   }
   return { moves: best, used: nodeBudget - budget.nodes };
 }

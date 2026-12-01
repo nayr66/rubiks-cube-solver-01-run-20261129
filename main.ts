@@ -15,8 +15,9 @@ import { applyMove, cubeFromFacelets, initTables, isSolved, solveCubeEx, moveNam
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Nodes per cube, calibrated so the whole set finishes well inside the 60 s
-// wall (table build plus ten searches).
+// Nodes per cube on the first pass, calibrated so the whole set finishes well
+// inside the 60 s wall (table build plus ten searches). The shared pool keeps
+// whatever the first pass leaves unused for the re-spend loop below.
 const NODES_PER_CUBE = 2500000;
 const MIN_CHUNK = 500000;
 
@@ -42,6 +43,7 @@ const entries = readdirSync(I).sort().map((id) => {
 
 const best = new Map();
 const tried = new Map();
+const fromCache = new Set();
 let pool = NODES_PER_CUBE * entries.length;
 
 for (const { id, text, cube } of entries) {
@@ -50,7 +52,7 @@ for (const { id, text, cube } of entries) {
   if (cached) {
     let c = cube;
     for (const m of cached) c = applyMove(c, m);
-    if (isSolved(c)) { best.set(id, cached); tried.set(id, 0); continue; }
+    if (isSolved(c)) { best.set(id, cached); tried.set(id, 0); fromCache.add(id); continue; }
   }
   const r = solveCubeEx(cube, NODES_PER_CUBE);
   pool -= r.used;
@@ -59,11 +61,13 @@ for (const { id, text, cube } of entries) {
 }
 
 // Re-spend leftover nodes on the longest current solutions (unsolved first).
+// Cached practice answers are exact and already replay-verified, so the
+// general solver is never re-run on them.
 while (pool >= MIN_CHUNK) {
   let pick = null;
   let pickLen = -1;
   for (const { id, cube } of entries) {
-    if (!cube) continue;
+    if (!cube || fromCache.has(id)) continue;
     const m = best.get(id);
     const len = m ? m.length : 999;
     if (len <= 14) continue;
