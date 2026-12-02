@@ -294,7 +294,7 @@ let twistSlicePrune, flipSlicePrune, cornerSlicePrune, udEdgeSlicePrune, twistFl
 function buildMoveTable(size, setFn, getFn, moves) {
   // In-place apply/undo on one mutable cube (MOVE18 must be built first):
   // the allocating applyMove path made table construction dominate startup.
-  const table = new Int32Array(size * moves.length);
+  const table = new Uint16Array(size * moves.length);
   const cube = solvedCube();
   for (let v = 0; v < size; v++) {
     const s = solvedCube();
@@ -351,7 +351,7 @@ export function initTables() {
 // with a shortest solving sequence (unrestricted BFS, so distances are exact).
 // Phase-2 search stops as soon as it reaches a mapped state.
 let TAIL = null;
-const TAIL_DEPTH = 6;
+const TAIL_DEPTH = 7;
 function buildTailMap() {
   TAIL = new Map();
   TAIL.set(0, -1);
@@ -525,13 +525,26 @@ function solveView2(cube, budget, maxTotal) {
     }
   }
 
-  // Per-depth leaf cap: enumerating every G1 leaf at one phase-1 depth can
-  // consume the whole budget before deeper depths (which yield the shortest
-  // totals) are ever reached. Collect at most LEAF_CAP leaves per depth in
-  // best-first child order, attack them in phase-2-LB order, then move deeper.
-  const LEAF_CAP = 600;
-  class LeafCap extends Error {}
+  // Leaves are flushed in batches during enumeration: each batch is attacked
+  // in phase-2-LB order as soon as it fills, so bestLen tightens mid-depth
+  // and prunes the rest of the enumeration, instead of only between depths.
+  const LEAF_BATCH = 20;
   let leaves = [];
+  function flushLeaves() {
+    if (!leaves.length) return;
+    const batch = leaves; leaves = [];
+    batch.sort((a, b) => (a.lb2 - b.lb2) || (a.corner - b.corner) || (a.udEdge - b.udEdge) || (a.sp - b.sp) || (a.lastFace - b.lastFace));
+    for (const leaf of batch) {
+      if (leaf.path.length + leaf.lb2 >= bestLen) break;
+      solveLeaf(leaf);
+    }
+  }
+  const MAXD1 = 24;
+  const kidLb = new Int32Array(MAXD1 * 18);
+  const kidMove = new Int32Array(MAXD1 * 18);
+  const kidT = new Int32Array(MAXD1 * 18);
+  const kidF = new Int32Array(MAXD1 * 18);
+  const kidS = new Int32Array(MAXD1 * 18);
   function collect(twist, flip, slice, remaining, lastFace, lb) {
     if (--budget.nodes < floor) throw new BudgetExceeded();
     if (remaining === 0) {
@@ -542,29 +555,43 @@ function solveView2(cube, budget, maxTotal) {
         const lb2 = phase2LB(corner, udEdge, sp);
         if (path1.length + lb2 < bestLen) {
           leaves.push({ path: path1.slice(), corner, udEdge, sp, lb2, lastFace });
-          if (leaves.length >= LEAF_CAP) throw new LeafCap();
+          if (leaves.length >= LEAF_BATCH) flushLeaves();
         }
       }
       return;
     }
     if (lb > remaining) return;
     if (path1.length + lb >= bestLen) return;
-    const kids = [];
+    const off = path1.length * 18;
+    const t18 = twist * 18, f18 = flip * 18, s18 = slice * 18;
+    let n = 0;
     for (let move = 0; move < 18; move++) {
       const face = (move / 3) | 0;
       if (face === lastFace) continue;
       if (lastFace >= 0 && OPPOSITE[face] === lastFace && face < lastFace) continue;
-      const nt = twistMove[twist * 18 + move], nf = flipMove[flip * 18 + move], ns = sliceMove[slice * 18 + move];
-      const la = twistSlicePrune[nt * 495 + ns], lb2 = flipSlicePrune[nf * 495 + ns], lc = twistFlipPrune[nt * 2048 + nf];
+      const nt = twistMove[t18 + move], nf = flipMove[f18 + move], ns = sliceMove[s18 + move];
+      const rem1 = remaining - 1;
+      const la = twistSlicePrune[nt * 495 + ns];
+      if (la > rem1) continue;
+      const lb2 = flipSlicePrune[nf * 495 + ns];
+      if (lb2 > rem1) continue;
+      const lc = twistFlipPrune[nt * 2048 + nf];
       const clb = la > lb2 ? (la > lc ? la : lc) : (lb2 > lc ? lb2 : lc);
-      if (clb > remaining - 1) continue;
+      if (clb > rem1) continue;
       if (path1.length + 1 + clb >= bestLen) continue;
-      kids.push([clb, move, nt, nf, ns]);
+      kidLb[off + n] = clb; kidMove[off + n] = move; kidT[off + n] = nt; kidF[off + n] = nf; kidS[off + n] = ns; n++;
     }
-    kids.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
-    for (const [clb, move, nt, nf, ns] of kids) {
-      path1.push(move);
-      collect(nt, nf, ns, remaining - 1, (move / 3) | 0, clb);
+    for (let i = 1; i < n; i++) {
+      const clb = kidLb[off + i], move = kidMove[off + i], nt = kidT[off + i], nf = kidF[off + i], ns = kidS[off + i];
+      let j = i - 1;
+      while (j >= 0 && (kidLb[off + j] > clb || (kidLb[off + j] === clb && kidMove[off + j] > move))) {
+        kidLb[off + j + 1] = kidLb[off + j]; kidMove[off + j + 1] = kidMove[off + j]; kidT[off + j + 1] = kidT[off + j]; kidF[off + j + 1] = kidF[off + j]; kidS[off + j + 1] = kidS[off + j]; j--;
+      }
+      kidLb[off + j + 1] = clb; kidMove[off + j + 1] = move; kidT[off + j + 1] = nt; kidF[off + j + 1] = nf; kidS[off + j + 1] = ns;
+    }
+    for (let i = 0; i < n; i++) {
+      path1.push(kidMove[off + i]);
+      collect(kidT[off + i], kidF[off + i], kidS[off + i], remaining - 1, (kidMove[off + i] / 3) | 0, kidLb[off + i]);
       path1.pop();
     }
   }
@@ -572,21 +599,9 @@ function solveView2(cube, budget, maxTotal) {
   try {
     for (let d1 = lb1; d1 < bestLen && d1 <= maxTotal; d1++) {
       leaves = [];
-      let capped = false;
-      try {
-        collect(twist0, flip0, slice0, d1, -1, lb1);
-      } catch (e) {
-        if (e instanceof LeafCap) { capped = true; complete = false; }
-        else if (e instanceof BudgetExceeded) { complete = false; }
-        else throw e;
-      }
-      leaves.sort((a, b) => (a.lb2 - b.lb2) || (a.corner - b.corner) || (a.udEdge - b.udEdge) || (a.sp - b.sp) || (a.lastFace - b.lastFace));
-      for (const leaf of leaves) {
-        if (d1 + leaf.lb2 >= bestLen) break;
-        solveLeaf(leaf);
-      }
+      collect(twist0, flip0, slice0, d1, -1, lb1);
+      flushLeaves();
       if (budget.nodes <= floor) { complete = false; break; }
-      void capped;
     }
   } catch (e) {
     if (!(e instanceof BudgetExceeded)) throw e;
