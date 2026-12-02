@@ -18,10 +18,10 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Nodes per cube on the first pass, calibrated so the whole set finishes well
 // inside the 60 s wall (table build plus ten searches). The shared pool keeps
 // whatever the first pass leaves unused for the re-spend loop below. The
-// budget rose from 2.5M to 3.5M when the search got faster per node (typed
+// budget rose from 2.5M to 3.0M when the search got faster per node (typed
 // child lists, early-exit pruning reads, Uint16 move tables) and leaves began
 // flushing in batches, which tightens the bound mid-enumeration.
-const NODES_PER_CUBE = 3500000;
+const NODES_PER_CUBE = 3000000;
 const MIN_CHUNK = 500000;
 
 // Exact answers for the public practice set, keyed by the full facelet string.
